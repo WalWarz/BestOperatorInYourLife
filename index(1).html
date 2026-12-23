@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quel opérateur chez moi ?</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--fg:#1b1f24;--bd:#ccd;--ac:#2456d6}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#14171c;--fg:#e8eaf0;--bd:#3a4050;--ac:#7ea2ff}}
+body{background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;max-width:720px;margin:auto;padding:16px}
+input,select,button{font:inherit;padding:8px;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
+.lieu{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}.adr{flex:1 1 240px}.poids{width:70px}
+button{cursor:pointer}#go{border-color:var(--ac);color:var(--ac);font-weight:600}
+table{width:100%;border-collapse:collapse;margin-bottom:16px}td,th{border-bottom:1px solid var(--bd);padding:6px;text-align:left}
+</style>
+</head>
+<body>
+<h1>Quel opérateur chez moi ?</h1>
+<p>Saisissez vos lieux de vie et leur priorité (1 à 10). Estimation indicative à partir des antennes déclarées à l’ANFR.</p>
+<div id="lieux"></div>
+<button id="add">+ Lieu</button> <button id="go">Comparer</button>
+<div id="out" aria-live="polite"></div>
+<script>
+const PORTEES={700:[2,10],800:[2,10],900:[2,10],1800:[1.2,5],2100:[1,4],2600:[.8,2],3500:[.4,1.2],26000:[.15,0]};
+const DEBIT={700:1,800:1,900:1,1800:2,2100:1.5,2600:2,3500:6,26000:6};
+const $=id=>document.getElementById(id), rad=x=>x*Math.PI/180;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+
+function ajouter(nom,poids){
+  const d=document.createElement('div');d.className='lieu';
+  d.innerHTML=`<input class="adr" placeholder="Adresse (${nom})" aria-label="Adresse ${nom}">
+  <input class="poids" type="number" min="1" max="10" value="${poids}" aria-label="Priorité">
+  <select aria-label="Zone"><option value="auto">Auto</option><option value="ville">Ville</option><option value="campagne">Campagne</option></select>
+  <button aria-label="Retirer">×</button>`;
+  d.querySelector('button').onclick=()=>d.remove();
+  $('lieux').append(d);
+}
+[['maison',10],['travail',8],['loisir',2]].forEach(x=>ajouter(...x));
+$('add').onclick=()=>ajouter('autre',5);
+
+async function json(url){const r=await fetch(url);if(!r.ok)throw Error('Erreur '+r.status+' du service');return r.json();}
+
+async function geocoder(adresse){
+  const j=await json('https://data.geopf.fr/geocodage/search?limit=1&q='+encodeURIComponent(adresse));
+  const f=j.features[0];if(!f)throw Error('Adresse introuvable : '+adresse);
+  const [lon,lat]=f.geometry.coordinates;return {lat,lon,label:f.properties.label};
+}
+
+async function antennes(p,rayon){
+  // Tuiles préparées par build.py, servies par le même site
+  const i=Math.floor(p.lat*10), k=Math.floor(p.lon*10), appels=[];
+  for(let x=i-2;x<=i+2;x++)for(let y=k-2;y<=k+2;y++)
+    appels.push(fetch(`data/${x}_${y}.json`).then(r=>{if(r.ok)return r.json();if(r.status===404)return [];throw Error('Données indisponibles ('+r.status+')');}));
+  const records=(await Promise.all(appels)).flat();
+  const liste=[];
+  for(const r of records){
+    if(!['en service','techniquement opérationnel'].includes(String(r.statut).toLowerCase()))continue;
+    const sys=String(r.emr_lb_systeme), b=sys.match(/\b(700|800|900|1800|2100|2600|3500|26000)\b/);
+    const c=Array.isArray(r.coordonnees)?r.coordonnees:String(r.coordonnees).split(',');
+    if(!b||sys.startsWith('GSM')||c.length!==2)continue;
+    const lat=+c[0],lon=+c[1],dl=rad(p.lon-lon),p1=rad(lat),p2=rad(p.lat);
+    const h=Math.sin((p2-p1)/2)**2+Math.cos(p1)*Math.cos(p2)*Math.sin(dl/2)**2;
+    const d=12742*Math.asin(Math.sqrt(h));
+    const cap=Math.atan2(Math.sin(dl)*Math.cos(p2),Math.cos(p1)*Math.sin(p2)-Math.sin(p1)*Math.cos(p2)*Math.cos(dl))*180/Math.PI;
+    const az=(String(r.list_azimut||'').match(/\d+(\.\d+)?/g)||[]).map(Number);
+    if(d*1000>rayon)continue;
+    liste.push({op:r.adm_lb_nom,b:+b[1],d,cap,az,site:r.sup_id});
+  }
+  return {liste};
+}
+
+async function evaluer(p,zone){
+  let data=await antennes(p,2000);
+  if(zone==='auto')zone=new Set(data.liste.map(a=>a.site)).size>=8?'ville':'campagne';
+  data=await antennes(p,zone==='ville'?3000:12000);
+  const sig={};
+  for(const a of data.liste){
+    const portee=PORTEES[a.b][zone==='ville'?0:1];if(!portee)continue;
+    let s=1/(1+(a.d/portee)**3.5);
+    if(a.az.length){
+      const e=Math.min(...a.az.map(z=>Math.abs((((a.cap-z+180)%360)+360)%360-180)));
+      s*=Math.max(.3,Math.cos(rad(Math.min(e,90)*.8)));
+    }
+    const o=sig[a.op]??={};o[a.b]=Math.max(o[a.b]||0,s);
+  }
+  const res={};
+  for(const [op,bandes] of Object.entries(sig)){
+    const couv=Math.max(...Object.values(bandes));
+    const deb=Math.min(1,Object.entries(bandes).reduce((t,[b,s])=>t+DEBIT[b]*s,0)/10);
+    res[op]={couv,deb,score:100*(.7*couv+.3*deb)};
+  }
+  return {zone,res};
+}
+
+const pct=x=>Math.round(x*100)+' %';
+$('go').onclick=async()=>{
+  const saisis=[...document.querySelectorAll('.lieu')].map(d=>{
+    const [a,w]=d.querySelectorAll('input');
+    return {adr:a.value.trim(),poids:+w.value,zone:d.querySelector('select').value};
+  }).filter(l=>l.adr&&l.poids>0);
+  if(!saisis.length){$('out').textContent='Saisissez au moins une adresse.';return;}
+  $('go').disabled=true;$('out').textContent='Calcul en cours…';
+  try{
+    const lieux=[];
+    for(const l of saisis){const p=await geocoder(l.adr);lieux.push({...l,...p,...await evaluer(p,l.zone)});}
+    const total=lieux.reduce((t,l)=>t+l.poids,0), scores={};
+    for(const l of lieux)for(const [op,r] of Object.entries(l.res))scores[op]=(scores[op]||0)+r.score*l.poids/total;
+    const tri=Object.entries(scores).sort((a,b)=>b[1]-a[1]);
+    if(!tri.length)throw Error('Aucune antenne trouvée près de ces adresses.');
+    $('out').innerHTML='<h2>Classement</h2><table>'+tri.map(([o,s],i)=>`<tr><td>${i+1}. ${esc(o)}</td><td>${s.toFixed(0)} / 100</td></tr>`).join('')+'</table>'+
+      lieux.map(l=>`<h3>${esc(l.label)} (${l.zone})</h3><table><tr><th>Opérateur</th><th>Couverture</th><th>Débit</th></tr>`+
+      tri.map(([o])=>{const r=l.res[o]||{couv:0,deb:0};return `<tr><td>${esc(o)}</td><td>${pct(r.couv)}</td><td>${pct(r.deb)}</td></tr>`}).join('')+'</table>').join('');
+  }catch(e){$('out').textContent='Échec : '+e.message;}
+  $('go').disabled=false;
+};
+</script>
+</body>
+</html>
