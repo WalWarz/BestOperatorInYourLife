@@ -1,0 +1,26 @@
+name: Publier le site
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - name: Télécharger les données ANFR
+        run: curl -fL --retry 3 -o antennes.csv "https://data.anfr.fr/d4c/api/records/2.0/resource/format=csv&resource_id=88ef0887-6b0f-4d3f-8545-6d64c8f597da&use_labels_for_header=false"
+      - run: python3 build.py antennes.csv
+      - run: cp index.html site/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
